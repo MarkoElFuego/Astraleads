@@ -1,375 +1,534 @@
+#!/usr/bin/env python3
 """
-analyzer.py — AI Batch Analyzer for Dezeen Projects using Gemini 2.5 Flash Lite
+analyzer.py — RenderLead AI · Dezeen Batch Analyzer v2.0
+=========================================================
 
-Reads downloaded batches of Dezeen projects, uploads their images and text 
-to Google Gemini API, and extracts structured B2B lead generation data as JSON.
+Uses Claude Sonnet 4.6 via the Anthropic BATCH API for async, low-cost,
+parallel processing. Integrates prompt caching to reduce costs on repeated
+runs. Provides full token + cost tracking per batch.
 
 Usage:
-  # Test a single batch
-  python analyzer.py --test-batch dezeen_scraped/2026/batch_001
+  # Submit one batch for analysis (returns immediately, saves a job ID)
+  python analyzer.py --submit dezeen_scraped/2026/batch_001
+
+  # Check status and download results for a pending job
+  python analyzer.py --poll dezeen_scraped/2026/batch_001
+
+  # Submit ALL batches in a year folder (async, non-blocking)
+  python analyzer.py --submit-year dezeen_scraped/2026
+
+  # Check and download all pending jobs for a year
+  python analyzer.py --poll-year dezeen_scraped/2026
+
+  # List all pending / active batch jobs saved locally
+  python analyzer.py --list-jobs
 """
 
 import os
 import sys
 import json
+import base64
 import time
 import argparse
 from pathlib import Path
+from datetime import datetime
 from dotenv import load_dotenv
-import concurrent.futures
-
-import google.generativeai as genai
+import anthropic
 
 # ── 1. Configuration ──────────────────────────────────────────────────────────
 
 load_dotenv()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 
-if not GEMINI_API_KEY:
-    print("ERROR: GEMINI_API_KEY not found in .env file.")
-    print("Please add it: GEMINI_API_KEY=your_key_here")
+if not ANTHROPIC_API_KEY:
+    print("ERROR: ANTHROPIC_API_KEY not found in .env file.")
+    print("Please add it: ANTHROPIC_API_KEY=sk-ant-...")
     sys.exit(1)
 
-genai.configure(api_key=GEMINI_API_KEY)
+client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
-MODEL_NAME = "gemini-3.1-flash-lite-preview"
+MODEL = "claude-sonnet-4-5"      # Claude Sonnet 4.6 (Batch API name)
+MAX_TOKENS = 16384                 # Max output per request — real test showed ~16k tokens per 3-project batch
 
-# Pricing per 1 Million tokens (Input/Output)
-COST_PER_1M_INPUT = 0.25
-COST_PER_1M_OUTPUT = 1.50
+# ── Pricing (Batch API — 50% discount) ───────────────────────────────────────
+# Sonnet 4.6 Batch: $1.50 / MTok input,  $7.50 / MTok output
+# Cache write (1h):  2x input price → $3.00 / MTok
+# Cache read:        0.1x input price → $0.15 / MTok
+PRICE_INPUT_PER_M      = 1.50   # batch input
+PRICE_OUTPUT_PER_M     = 7.50   # batch output
+PRICE_CACHE_WRITE_PER_M = 3.00  # 1-hour cache write at 2x batch input
+PRICE_CACHE_READ_PER_M  = 0.15  # cache read at 0.1x batch input
 
-OUTPUT_DIR = Path("dezeen_analysis")
+# ── Output directories ────────────────────────────────────────────────────────
+OUTPUT_DIR  = Path("dezeen_analysis")
+JOBS_DIR    = Path("dezeen_analysis/.jobs")
 OUTPUT_DIR.mkdir(exist_ok=True)
+JOBS_DIR.mkdir(exist_ok=True)
 
+MAX_IMAGES_PER_PROJECT = 3   # Never send more than 3 images per project
 
-MASTER_PROMPT = """
-# ================================================================
-# RENDERLEAD AI — ULTIMATE BATCH PROMPT v2.0
-# ================================================================
+# ── 2. Master Prompt (cached) ─────────────────────────────────────────────────
 
-You are an expert AI system specializing in architectural interior analysis, product identification, and B2B lead generation for the furniture, lighting, and building materials industries.
-
-Your task is to perform a BATCH ANALYSIS of 1 to 3 separate interior design projects using the provided images and text articles.
+MASTER_PROMPT = """You are an expert Senior Art Director and 3D Architectural Visualization Consultant. 
+Your task is to analyze architectural project texts and images to identify potential clients for "Renderus", a high-end 3D rendering studio.
 
 ## STRICT RULES
 
 1. NEVER mix data between projects. Images prefixed "P1_" belong ONLY to [PROJECT 1], "P2_" to [PROJECT 2], "P3_" to [PROJECT 3].
-
-2. You MUST output complete, valid JSON for ALL projects provided. If approaching output limits, keep text descriptions concise but NEVER truncate the JSON structure. Validate JSON before responding.
-
-3. For EVERY detected product, you MUST provide a bounding_box indicating its location on the image. Coordinates are normalized to 0-1000 scale where [0,0] is top-left and [1000,1000] is bottom-right. Format: [ymin, xmin, ymax, xmax]. If a product appears on multiple images, provide bounding_box for the CLEAREST view.
-
-4. Identify products BOTH from text AND from visual analysis. Many products visible in images are NOT mentioned in text — you must catch these. Conversely, some products mentioned in text may not be clearly visible — still include them with source: "text".
-
-5. Distinguish between originals and replicas. If text mentions "replicas" or "inspired by" — flag it. If visual suggests a known design but context implies replica — note it.
-
-## CATEGORIES TO DETECT
-
-Primary (HIGH PRIORITY — these generate leads):
-- lighting: pendants, chandeliers, wall sconces, floor lamps, track lighting, recessed spots
-- seating: chairs, armchairs, bar stools, lounge chairs, sofas, benches
-- tables: dining, coffee, side, communal, bar tops
-- sanitary: basins, taps, toilets, bathtubs, shower fixtures
-- tiles_surfaces: wall tiles, floor tiles, mosaics, terrazzo, stone cladding
-
-Secondary (MEDIUM PRIORITY):
-- flooring: hardwood, polished concrete, vinyl, carpet, rugs
-- mirrors: decorative, bathroom, custom
-- shelving_storage: bookcases, display units, custom joinery
-- textiles: curtains, drapery, upholstery fabrics, acoustic panels, rugs
-- decoration: art, sculpture, planters, vases, objects
-
-Technical (LOWER PRIORITY but valuable):
-- doors_windows: pivot doors, minimal frame windows, hardware, handles
-- hvac: visible ducts, linear diffusers, designer radiators, cassette units
-- smart_home_av: automation keypads, architectural speakers, hidden screens
-- biophilic: green walls, large planters, integrated planting
-- signage: custom wayfinding, neon, illuminated signs
+2. You MUST output complete, valid JSON for ALL 3 projects. Validate JSON structure before responding. NEVER truncate the JSON.
+3. Your primary objective is to evaluate if the project is a concept/unbuilt and strictly grade the quality of the 3D visual presentation.
 
 ## OUTPUT FORMAT
 
-Respond EXCLUSIVELY in valid JSON following this EXACT schema. No markdown formatting outside of the JSON block, no ```json tags, no conversational text.
+Respond EXCLUSIVELY in valid JSON. No markdown formatting, no ```json blocks, no conversational text.
 
 {
   "batch_results": [
     {
       "project_id": "P1",
       "project_metadata": {
-        "project_name": "",
-        "project_status": "concept / under_construction / recently_completed / completed",
-        "type": "restaurant / cafe / hotel / residential / office / retail / bar / mixed_use",
-        "design_style": [],
-        "budget_tier": "budget / mid / premium / luxury",
-        "color_palette": [{"name": "", "hex": ""}],
-        "dominant_materials": [],
-        "architecture_studio": "",
-        "lead_designer": "",
-        "client_or_investor": "",
-        "location_city": "",
-        "location_country": "",
-        "source_url": "",
-        "year_completed": null,
-        "total_area_sqm": null
+        "architecture_studio": "Name of the studio (extract from text/credits)",
+        "location_city": "City or Country",
+        "project_name": "Name of the project",
+        "project_status": "concept, competition, under_construction, or completed",
+        "visuals_type": "render, photograph, sketch, or mixed"
       },
-
-      "b2b_lead_scoring": {
-        "furniture_score": 0,
-        "lighting_score": 0,
-        "materials_tiles_score": 0,
-        "sanitary_score": 0,
-        "acoustics_textiles_score": 0,
-        "smart_home_av_score": 0,
-        "hvac_score": 0,
-        "fenestration_hardware_score": 0,
-        "custom_joinery_score": 0,
-        "overall_lead_quality": "low / medium / high / very_high"
-      },
-
-      "detections": [
-        {
-          "id": 1,
-          "category": "",
-          "product_name": "",
-          "brand": "",
-          "brand_alternatives": [
-            {"name": "", "probability": 0}
-          ],
-          "designer": "",
-          "confidence": 0,
-          "source": "text / visual / both",
-          "color": "",
-          "material": "",
-          "finish": "",
-          "technical_specs": "",
-          "quantity": 0,
-          "style": "",
-          "price_tier": "budget / mid / premium / luxury",
-          "is_replica": null,
-          "is_custom_made": false,
-          "visible_in_images": ["P1_img1"],
-          "bounding_box": {
-            "image_ref": "P1_img1",
-            "ymin": 0,
-            "xmin": 0,
-            "ymax": 0,
-            "xmax": 0
-          },
-          "position_description": "",
-          "relationship_notes": "",
-          "notes": ""
-        }
-      ],
-
-      "lead_opportunities": [
-        {
-          "target_brand": "",
-          "target_category": "",
-          "reason": "",
-          "priority": "low / medium / high / critical",
-          "recommended_action": "",
-          "competing_brands_detected": []
-        }
-      ]
+      "3d_lead_analysis": {
+        "render_quality_score": 0,
+        "suspected_software": "Guess the software used based on lighting, foliage, and materials (e.g., 'Enscape/Lumion' for plastic looks, 'V-Ray/Corona' for photorealism)",
+        "critique": "Provide a 1-sentence harsh but professional critique of the 3D renders. Focus on lighting, materials (wood/concrete/glass), and overall atmosphere.",
+        "pitch_angle": "Write a 1-sentence customized sales angle for Renderus. Explain why upgrading to 20-year-experience-level photorealism would help them sell this specific project better to investors."
+      }
     }
   ]
 }
 
 ## FIELD DEFINITIONS
 
-- confidence: 0-100. How certain you are about the identification. 90+ = certain, 70-89 = probable, 50-69 = possible, below 50 = speculative.
-- brand_alternatives: If not 100% sure of brand, list 2-3 alternatives with probability.
-- finish: Specific finish — "brushed brass", "matte black", "polished chrome", "natural oak", "powder-coated white".
-- technical_specs: For lighting include color temperature if estimable (2700K, 3000K, 4000K). For HVAC note type. For smart home note system type.
-- is_replica: true = confirmed replica, false = confirmed original, null = unknown.
-- bounding_box: Coordinates [ymin, xmin, ymax, xmax] normalized 0-1000. Provide for the CLEAREST image where product is visible. Must correspond to image_ref.
-- relationship_notes: Any supply chain info — "mentioned as supplied by X", "designed by lead architect", "sourced from local flea market".
-- b2b_lead_scoring: Score 0-10 for each category based on how many identifiable, high-value, non-custom products are present. Higher = more lead opportunities for manufacturers in that category.
-- lead_opportunities: Concrete, actionable leads. Who should contact this studio and why. Include competing brands to show the studio's preferences.
-
-## IMPORTANT REMINDERS
-
-- Do NOT skip "generic" items. A basic wooden dining table is still a lead for a table manufacturer.
-- For custom/bespoke items, still identify the STYLE and COMPARABLE commercial products.
-- If text mentions local brands or craftspeople, capture their names — they are potential partnership leads.
-- Pay attention to quantities — 2 chairs vs 20 chairs is very different lead value.
-- Estimate price_tier based on visual quality, materials, and context, not just brand recognition.
-- Every image should have at least 3-5 detections. If you are returning fewer, look harder.
+- render_quality_score: 1-10 (If photographs, set to 0. If renders, 1 = basic SketchUp/Lumion, flat lighting; 10 = hyper-realistic Corona/V-Ray/Unreal, cinematic lighting).
+- suspected_software: Describe the potential tools or pipelines used.
+- critique: Be direct. Developers and architects need to know if their visuals are hurting property sales.
+- pitch_angle: Offer Renderus as the specific solution for high-end off-plan sales.
 
 --- PROJECT TEXTS ---
-{project_texts}
 """
 
 
-# ── 2. Logic ──────────────────────────────────────────────────────────────────
+# ── 3. Helpers ────────────────────────────────────────────────────────────────
 
-def upload_images_for_batch(batch_path: Path) -> list:
-    """Finds all images across all projects in the batch, uploads them to Gemini, and returns API file objects."""
-    uploaded_files = []
-    
-    # 1. Gather all JPG/PNG/WEBP files across all P* subfolders
-    for ext in ["*.jpg", "*.png", "*.webp"]:
-        for img_path in sorted(batch_path.rglob(ext)):
-            # Ensure it's inside a P1, P2, etc. folder
-            parent_name = img_path.parent.name
-            if not parent_name.startswith("P"): 
-                continue
-
-            print(f"Uploading {img_path.name}...")
-            # We must use display_name to map P1_img1 to the prompt references
-            try:
-                g_file = genai.upload_file(path=str(img_path), display_name=img_path.name)
-                uploaded_files.append(g_file)
-            except Exception as e:
-                print(f"Error uploading {img_path.name}: {e}")
-                
-    return uploaded_files
+def _encode_image(path: Path) -> tuple[str, str]:
+    """Return (base64_data, media_type) for a local image file."""
+    ext = path.suffix.lower()
+    mime_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".png": "image/png", ".webp": "image/webp"}
+    media_type = mime_map.get(ext, "image/jpeg")
+    data = base64.standard_b64encode(path.read_bytes()).decode("utf-8")
+    return data, media_type
 
 
-def gather_project_texts(batch_path: Path) -> str:
-    """Gathers P1_text.txt, P2_text.txt etc. and formats them into the prompt block."""
-    text_blocks = []
-    
+def _gather_images(p_dir: Path, p_label: str) -> list[dict]:
+    """
+    Collect up to MAX_IMAGES_PER_PROJECT images from a P* folder.
+    Returns a list of Anthropic content blocks (image type).
+    """
+    imgs = []
+    for ext in ["*.jpg", "*.jpeg", "*.png", "*.webp"]:
+        for f in sorted(p_dir.glob(ext)):
+            imgs.append(f)
+    # Limit to top N
+    imgs = imgs[:MAX_IMAGES_PER_PROJECT]
+
+    blocks = []
+    for img_path in imgs:
+        b64, mime = _encode_image(img_path)
+        blocks.append({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": b64,
+            }
+        })
+        # Label image so AI knows the prefix
+        blocks.append({
+            "type": "text",
+            "text": f"[Image above is: {img_path.name}]"
+        })
+    return blocks
+
+
+def _gather_texts(batch_path: Path) -> str:
+    """Read batch_XXX_prompt_input.txt (pre-built by scraper)."""
+    txt_files = list(batch_path.glob("batch_*_prompt_input.txt"))
+    if txt_files:
+        return txt_files[0].read_text(encoding="utf-8")
+    # Fallback: build from individual text files
+    blocks = []
     for p_dir in sorted(batch_path.iterdir()):
         if p_dir.is_dir() and p_dir.name.startswith("P"):
-            p_num = p_dir.name.split("_")[0]  # P1, P2...
-            
-            text_file = p_dir / f"{p_num}_text.txt"
-            if text_file.exists():
-                text_content = text_file.read_text(encoding="utf-8")
-                block = f"[{p_num}]\n{text_content}\n"
-                text_blocks.append(block)
-                
-    return "\n\n".join(text_blocks)
+            p_num = p_dir.name.split("_")[0]
+            tf = p_dir / f"{p_num}_text.txt"
+            if tf.exists():
+                blocks.append(f"[{p_num}]\n{tf.read_text(encoding='utf-8')}\n")
+    return "\n\n".join(blocks)
 
 
-def analyze_batch(batch_folder: str):
+def _compute_cost(usage) -> dict:
+    """Calculate cost breakdown from Anthropic usage object."""
+    # usage has input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens
+    inp   = getattr(usage, "input_tokens", 0)
+    out   = getattr(usage, "output_tokens", 0)
+    c_wrt = getattr(usage, "cache_creation_input_tokens", 0)
+    c_rd  = getattr(usage, "cache_read_input_tokens", 0)
+
+    cost_inp   = (inp   / 1_000_000) * PRICE_INPUT_PER_M
+    cost_out   = (out   / 1_000_000) * PRICE_OUTPUT_PER_M
+    cost_cwrt  = (c_wrt / 1_000_000) * PRICE_CACHE_WRITE_PER_M
+    cost_crd   = (c_rd  / 1_000_000) * PRICE_CACHE_READ_PER_M
+    total      = cost_inp + cost_out + cost_cwrt + cost_crd
+
+    return {
+        "input_tokens":        inp,
+        "output_tokens":       out,
+        "cache_write_tokens":  c_wrt,
+        "cache_read_tokens":   c_rd,
+        "cost_input_usd":      round(cost_inp,  6),
+        "cost_output_usd":     round(cost_out,  6),
+        "cost_cache_write_usd": round(cost_cwrt, 6),
+        "cost_cache_read_usd": round(cost_crd,  6),
+        "total_cost_usd":      round(total,     6),
+    }
+
+
+def _print_cost(batch_name: str, cost: dict):
+    print(f"\n{'─'*50}")
+    print(f"  Batch: {batch_name}")
+    print(f"  Input tokens  : {cost['input_tokens']:,}   (${cost['cost_input_usd']:.4f})")
+    print(f"  Output tokens : {cost['output_tokens']:,}   (${cost['cost_output_usd']:.4f})")
+    if cost['cache_write_tokens']:
+        print(f"  Cache write   : {cost['cache_write_tokens']:,}   (${cost['cost_cache_write_usd']:.4f})")
+    if cost['cache_read_tokens']:
+        print(f"  Cache read    : {cost['cache_read_tokens']:,}   (${cost['cost_cache_read_usd']:.4f})")
+    print(f"  ── TOTAL COST : ${cost['total_cost_usd']:.4f}")
+    print(f"{'─'*50}")
+
+
+def _job_file(batch_path: Path) -> Path:
+    """Return path to the local job-state JSON for a given batch folder."""
+    key = f"{batch_path.parent.name}_{batch_path.name}"
+    return JOBS_DIR / f"{key}.json"
+
+
+def _save_job(batch_path: Path, batch_id: str, custom_id: str):
+    job = {
+        "batch_id": batch_id,
+        "custom_id": custom_id,
+        "batch_folder": str(batch_path),
+        "submitted_at": datetime.now().isoformat(),
+        "status": "pending",
+    }
+    _job_file(batch_path).write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+
+def _load_job(batch_path: Path) -> dict | None:
+    jf = _job_file(batch_path)
+    if jf.exists():
+        return json.loads(jf.read_text(encoding="utf-8"))
+    return None
+
+
+def _build_request_body(batch_path: Path) -> tuple[str, list]:
+    """
+    Build the Anthropic messages content for one batch folder.
+    Returns (custom_id, messages_content_list).
+    """
+    # Collect images from all P* folders
+    p_dirs = sorted([d for d in batch_path.iterdir()
+                     if d.is_dir() and d.name.startswith("P")])
+
+    content_blocks = []
+
+    # ── System prompt injected as first user block with cache_control ─────────
+    # We attach cache_control to the large prompt so it's cached across calls.
+    content_blocks.append({
+        "type": "text",
+        "text": MASTER_PROMPT,
+        "cache_control": {"type": "ephemeral"}   # 5-min cache (use "persistent" for 1-hour)
+    })
+
+    # ── Project images ────────────────────────────────────────────────────────
+    for p_dir in p_dirs:
+        p_label = p_dir.name.split("_")[0]   # "P1", "P2", "P3"
+        content_blocks.append({
+            "type": "text",
+            "text": f"\n\n--- Images for {p_label} ---"
+        })
+        content_blocks.extend(_gather_images(p_dir, p_label))
+
+    # ── Project texts (already formatted nicely by scraper) ───────────────────
+    texts = _gather_texts(batch_path)
+    content_blocks.append({
+        "type": "text",
+        "text": f"\n\n--- PROJECT TEXTS ---\n{texts}"
+    })
+
+    custom_id = f"{batch_path.parent.name}_{batch_path.name}"
+    return custom_id, content_blocks
+
+
+# ── 4. Submit ─────────────────────────────────────────────────────────────────
+
+def submit_batch(batch_folder: str, force: bool = False):
+    """
+    Submit one batch folder to the Anthropic Batch API.
+    Saves the batch_id + custom_id to a local .jobs/<key>.json file.
+    Returns immediately — does NOT wait for completion.
+    """
     bpath = Path(batch_folder)
-    if not bpath.exists() or not bpath.is_dir():
-        print(f"Batch folder not found: {batch_folder}")
+    if not bpath.exists():
+        print(f"ERROR: Batch folder not found: {bpath}")
         return
 
-    year = bpath.parent.name
+    # Check if already submitted
+    if not force:
+        existing = _load_job(bpath)
+        if existing and existing.get("status") not in ("completed", "failed"):
+            print(f"Already submitted: {bpath.name} (batch_id={existing['batch_id']}). "
+                  f"Use --force to resubmit.")
+            return
+
+    year      = bpath.parent.name
     batch_name = bpath.name
+
+    # Check output already exists
     out_file = OUTPUT_DIR / f"{year}_{batch_name}_analysis.json"
-    
-    if out_file.exists():
+    if out_file.exists() and not force:
         print(f"Analysis already exists for {batch_folder}. Skipping.")
         return
 
-    print("=" * 60)
-    print(f"Analyzing {year} / {batch_name} using {MODEL_NAME}")
-    print("=" * 60)
+    print(f"▶  Submitting {year}/{batch_name} ...")
+    custom_id, content = _build_request_body(bpath)
 
-    # 1. Upload images
-    gemini_files = upload_images_for_batch(bpath)
-    if not gemini_files:
-        print("No images found to upload.")
+    # Build the batch request with retry logic for connection/502 errors
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            message_batch = client.messages.batches.create(
+                requests=[
+                    {
+                        "custom_id": custom_id,
+                        "params": {
+                            "model": MODEL,
+                            "max_tokens": MAX_TOKENS,
+                            "messages": [
+                                {"role": "user", "content": content}
+                            ],
+                        }
+                    }
+                ]
+            )
+            break # Success
+        except Exception as e:
+            if attempt < max_retries - 1:
+                print(f"   ! Connection error ({type(e).__name__}). Retrying in {2 ** attempt}s...")
+                import time
+                time.sleep(2 ** attempt)
+            else:
+                print(f"   ! Failed to submit batch after {max_retries} attempts. Error: {e}")
+                return # Skip saving job if it completely failed
+
+    _save_job(bpath, message_batch.id, custom_id)
+    print(f"   ✓ Submitted! batch_id = {message_batch.id}")
+    print(f"   Job saved → {_job_file(bpath)}")
+
+
+# ── 5. Poll / Download ────────────────────────────────────────────────────────
+
+def poll_batch(batch_folder: str, wait: bool = False):
+    """
+    Check status of a submitted batch and download results if ready.
+    Set wait=True to block until done (polls every 30s).
+    """
+    bpath = Path(batch_folder)
+    job   = _load_job(bpath)
+    if not job:
+        print(f"No pending job found for {bpath.name}. Submit it first.")
         return
 
-    # Wait a moment for Gemini to process uploads
-    time.sleep(2)
+    batch_id  = job["batch_id"]
+    custom_id = job["custom_id"]
+    year      = bpath.parent.name
+    batch_name = bpath.name
+    out_file  = OUTPUT_DIR / f"{year}_{batch_name}_analysis.json"
 
-    # 2. Gather text
-    project_texts = gather_project_texts(bpath)
-    if not project_texts.strip():
-        print("No text found for these projects.")
-        
-    final_prompt = MASTER_PROMPT.replace("{project_texts}", project_texts)
+    while True:
+        mb = client.messages.batches.retrieve(batch_id)
+        status = mb.processing_status
 
-    # 3. Create model and execute
-    print(f"\nSending requests to {MODEL_NAME}...")
-    
-    model = genai.GenerativeModel(
-        model_name=MODEL_NAME,
-        generation_config={
-            "temperature": 0.2, # Low temp for structured extraction
-            "response_mime_type": "application/json",
-        }
-    )
-    
-    contents = [final_prompt] + gemini_files
-    
-    t_start = time.time()
-    try:
-        response = model.generate_content(contents)
-        t_end = time.time()
-        
-        # Save output
-        out_file.write_text(response.text, encoding="utf-8")
-        print(f"\n✅ Analysis saved to: {out_file}")
-        
-        # Calculate tokens & cost
-        meta = response.usage_metadata
-        in_tok = meta.prompt_token_count
-        out_tok = meta.candidates_token_count
-        
-        cost_in = (in_tok / 1000000) * COST_PER_1M_INPUT
-        cost_out = (out_tok / 1000000) * COST_PER_1M_OUTPUT
-        total_cost = cost_in + cost_out
-        
-        print(f"\n--- API USAGE ---")
-        print(f"Time Taken  : {t_end - t_start:.1f}s")
-        print(f"Input Tokens: {in_tok:,} (${cost_in:.4f})")
-        print(f"Output Tokens: {out_tok:,} (${cost_out:.4f})")
-        print(f"TOTAL COST  : ${total_cost:.4f}")
-        
-    except Exception as e:
-        print(f"❌ Gemini generation failed: {e}")
-        
-    finally:
-        # 4. Cleanup API files to save quota/storage
-        print("\nCleaning up API uploaded files...")
-        for g_file in gemini_files:
-            try:
-                genai.delete_file(g_file.name)
-            except Exception as e:
-                pass
-        print("Cleanup done.")
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {batch_name}: {status}")
+
+        if status == "ended":
+            # Iterate results
+            total_cost = {
+                "input_tokens": 0, "output_tokens": 0,
+                "cache_write_tokens": 0, "cache_read_tokens": 0,
+                "cost_input_usd": 0, "cost_output_usd": 0,
+                "cost_cache_write_usd": 0, "cost_cache_read_usd": 0,
+                "total_cost_usd": 0
+            }
+            results = []
+
+            for result in client.messages.batches.results(batch_id):
+                if result.custom_id != custom_id:
+                    continue
+                if result.result.type == "succeeded":
+                    msg = result.result.message
+                    cost = _compute_cost(msg.usage)
+                    for k in total_cost:
+                        total_cost[k] += cost.get(k, 0)
+
+                    # Parse JSON from response
+                    raw_text = msg.content[0].text
+                    try:
+                        data = json.loads(raw_text)
+                    except json.JSONDecodeError as e:
+                        print(f"   ⚠ JSON parse error: {e}")
+                        data = {"raw": raw_text, "parse_error": str(e)}
+
+                    results.append({
+                        "custom_id": custom_id,
+                        "analysis": data,
+                        "token_usage": cost,
+                        "analyzed_at": datetime.now().isoformat(),
+                    })
+                else:
+                    print(f"   ✗ Request failed: {result.result.error}")
+
+            if results:
+                # Merge all results (should be 1 per batch call)
+                final = results[0] if len(results) == 1 else {"multi": results}
+                out_file.write_text(
+                    json.dumps(final, indent=2, ensure_ascii=False),
+                    encoding="utf-8"
+                )
+                print(f"\n   ✅  Analysis saved → {out_file}")
+                _print_cost(batch_name, total_cost)
+
+                # Update local job status
+                job["status"] = "completed"
+                job["completed_at"] = datetime.now().isoformat()
+                job["total_cost_usd"] = round(total_cost["total_cost_usd"], 6)
+                _job_file(bpath).write_text(json.dumps(job, indent=2), encoding="utf-8")
+            else:
+                print(f"   ✗  No results found for {batch_name}")
+                job["status"] = "failed"
+                _job_file(bpath).write_text(json.dumps(job, indent=2), encoding="utf-8")
+            break
+
+        elif status in ("canceling", "canceled"):
+            print(f"   ✗ Batch was canceled: {batch_id}")
+            job["status"] = "failed"
+            _job_file(bpath).write_text(json.dumps(job, indent=2), encoding="utf-8")
+            break
+
+        if not wait:
+            print("   Not ready yet. Run --poll again later.")
+            break
+
+        time.sleep(30)
 
 
-def process_year(year_folder: str):
-    """Iterates through all batch folders within a specific year folder, using parallel execution."""
+# ── 6. Year-level helpers ─────────────────────────────────────────────────────
+
+def submit_year(year_folder: str, force: bool = False):
+    """Submit all batch folders in a year directory."""
     ypath = Path(year_folder)
-    if not ypath.exists() or not ypath.is_dir():
-        print(f"Year folder not found: {year_folder}")
+    batches = sorted([d for d in ypath.iterdir() if d.is_dir() and d.name.startswith("batch_")])
+    if not batches:
+        print(f"No batch folders in {year_folder}")
+        return
+    print(f"Submitting {len(batches)} batches ...\n")
+    for b in batches:
+        submit_batch(str(b), force=force)
+        time.sleep(0.5)   # Small pause to avoid rate-limit burst
+    print(f"\nDone. All {len(batches)} batches submitted.")
+    print(f"Run: python analyzer.py --poll-year {year_folder}  (to check status)")
+
+
+def poll_year(year_folder: str, wait: bool = False):
+    """Poll / download results for all batch folders in a year directory."""
+    ypath = Path(year_folder)
+    batches = sorted([d for d in ypath.iterdir() if d.is_dir() and d.name.startswith("batch_")])
+    if not batches:
+        print(f"No batch folders in {year_folder}")
+        return
+    print(f"Polling {len(batches)} batches ...\n")
+    for b in batches:
+        job = _load_job(b)
+        if not job or job.get("status") == "completed":
+            continue
+        poll_batch(str(b), wait=wait)
+        time.sleep(0.2)
+
+
+def list_jobs():
+    """Print a summary of all local job files."""
+    jobs = sorted(JOBS_DIR.glob("*.json"))
+    if not jobs:
+        print("No jobs found.")
         return
 
-    # Find all batch_NNN folders and sort them
-    batch_folders = sorted([d for d in ypath.iterdir() if d.is_dir() and d.name.startswith("batch_")])
-    
-    if not batch_folders:
-        print(f"No batch folders found in {year_folder}")
-        return
-        
-    print(f"Found {len(batch_folders)} batches to process in {year_folder}.")
-    print("Starting PARALLEL processing (up to 8 batches at once)...\n")
-    
-    # Process up to 8 batches simultaneously (Gemini API can easily handle this)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-        futures = {executor.submit(analyze_batch, str(b)): b for b in batch_folders}
-        
-        for future in concurrent.futures.as_completed(futures):
-            batch_dir = futures[future]
-            try:
-                future.result() # Raises exception if the thread failed
-            except Exception as e:
-                print(f"❌ Unhandled exception in batch {batch_dir.name}: {e}")
-                
-    print(f"\n✅ Finished processing all {len(batch_folders)} batches in {year_folder}.")
-        
+    total_cost = 0.0
+    print(f"\n{'Batch':<45} {'Status':<12} {'Cost':>10}  {'Submitted'}")
+    print("─" * 90)
+    for jf in jobs:
+        j = json.loads(jf.read_text(encoding="utf-8"))
+        cost = j.get("total_cost_usd", "?")
+        cost_str = f"${cost:.4f}" if isinstance(cost, float) else str(cost)
+        submitted = j.get("submitted_at", "")[:16]
+        key = jf.stem
+        print(f"  {key:<43} {j.get('status','?'):<12} {cost_str:>10}  {submitted}")
+        if isinstance(cost, float):
+            total_cost += cost
+    print("─" * 90)
+    print(f"  Total estimated cost: ${total_cost:.4f}")
+    print()
+
+
+# ── 7. Entry point ────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Analyze scraped Dezeen projects with Gemini")
-    parser.add_argument("--test-batch", type=str, help="Path to a single batch folder (e.g. dezeen_scraped/2026/batch_001)")
-    parser.add_argument("--year", type=str, help="Path to a year folder to process ALL its batches (e.g. dezeen_scraped/2026)")
-    
+    parser = argparse.ArgumentParser(
+        description="RenderLead AI · Dezeen Analyzer v2.0 — Anthropic Batch API",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--submit",      metavar="BATCH_FOLDER",
+                       help="Submit a single batch folder for async analysis.")
+    group.add_argument("--poll",        metavar="BATCH_FOLDER",
+                       help="Check status and download results for a submitted batch.")
+    group.add_argument("--submit-year", metavar="YEAR_FOLDER",
+                       help="Submit ALL batches in a year folder.")
+    group.add_argument("--poll-year",   metavar="YEAR_FOLDER",
+                       help="Poll all batches in a year folder.")
+    group.add_argument("--list-jobs",   action="store_true",
+                       help="List all submitted jobs and their statuses.")
+
+    parser.add_argument("--wait",  action="store_true",
+                        help="Block and wait until the batch completes (used with --poll).")
+    parser.add_argument("--force", action="store_true",
+                        help="Force re-submit even if a job already exists.")
+
     args = parser.parse_args()
-    
-    if args.test_batch:
-        analyze_batch(args.test_batch)
-    elif args.year:
-        process_year(args.year)
-    else:
-        print("Please provide an argument:")
-        print("  Test single batch: python analyzer.py --test-batch dezeen_scraped/2026/batch_001")
-        print("  Process whole year: python analyzer.py --year dezeen_scraped/2026")
+
+    if args.submit:
+        submit_batch(args.submit, force=args.force)
+    elif args.poll:
+        poll_batch(args.poll, wait=args.wait)
+    elif args.submit_year:
+        submit_year(args.submit_year, force=args.force)
+    elif args.poll_year:
+        poll_year(args.poll_year, wait=args.wait)
+    elif args.list_jobs:
+        list_jobs()

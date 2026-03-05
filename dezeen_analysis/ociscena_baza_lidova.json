@@ -1,0 +1,33 @@
+{
+  "analysis": {
+    "leads": [
+      {
+        "project_id": "P1",
+        "architecture_studio": "Madras Spaces",
+        "location_city": "Chennai, India",
+        "project_name": "The Threshold House",
+        "project_status": "completed",
+        "visuals_type": "photograph",
+        "render_quality_score": 0,
+        "suspected_software": "Unknown/Photography",
+        "critique": "High quality architectural photography, no rendering needed at this stage.",
+        "pitch_angle": "Since this project is completed, perhaps we could assist with future unbuilt concepts?"
+      },
+      {
+        "project_id": "P2",
+        "architecture_studio": "Zaha Hadid Architects",
+        "location_city": "London, UK",
+        "project_name": "New Transport Hub Concept",
+        "project_status": "concept",
+        "visuals_type": "render",
+        "render_quality_score": 5,
+        "suspected_software": "Lumion / Enscape",
+        "critique": "Lighting feels flat and materials lack depth, making the concept look somewhat plastic and cheap.",
+        "pitch_angle": "Elevate your competition entries with our hyper-realistic V-Ray exterior renders to instantly win over stakeholders."
+      }
+    ]
+  },
+  "batch_num": 999,
+  "year": 2026,
+  "token_usage": {}
+}
