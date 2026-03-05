@@ -50,6 +50,8 @@ def _jina_headers() -> dict:
     h = {
         "Accept": "text/plain, text/markdown, */*",
         "User-Agent": "Mozilla/5.0 (compatible; RenderLeadScraper/1.0)",
+        "X-Engine": "browser",                  # Forces real browser engine to render full XML
+        "X-Retain-Images": "none",              # Faster rendering
     }
     if JINA_API_KEY:
         h["Authorization"] = f"Bearer {JINA_API_KEY}"
@@ -143,6 +145,8 @@ def _get_sub_sitemap_urls() -> list[str]:
             return sub_urls
 
     # Fallback: descending candidate list — caller skips empty ones and stops early
+    # (Dezeen currently ends at 61 as of early 2026. Setting START_N=62 gives slight future-proofing).
+    START_N = 62
     log(f"  Index unavailable. Scanning downward from post-sitemap{START_N}.xml")
     return [f"https://www.dezeen.com/post-sitemap{n}.xml" for n in range(START_N, 0, -1)]
 
@@ -162,6 +166,13 @@ def _fetch_sub_sitemap(url: str, delay_range: tuple[float, float]) -> list[Sitem
     # Extract all article URLs from the Jina-rendered text
     # Use finditer (not findall) to get full match strings, not capture-group tuples
     article_urls = list(dict.fromkeys(m.group(0) for m in ARTICLE_URL_RE.finditer(text)))
+    
+    # Dezeen 404 pages still contain ~23-30 URLs in the footer/sidebar.
+    # Real sitemaps contain 500-1000 URLs. If we see < 50, it's a 404 page.
+    if len(article_urls) < 50:
+        log(f"    → Skipped: likely 404 page ({len(article_urls)} URLs found, threshold 50)")
+        return []
+
     entries = []
     for article_url in article_urls:
         pub_date = _parse_date_from_url(article_url)
@@ -263,10 +274,12 @@ def get_sitemap_entries(
             for e in in_range:
                 all_entries[e.url] = e
 
-            # Stop if oldest entry here is before date_from
+            # Stop if the NEWEST entry here is before date_from.
+            # We use max(), not min(), because sitemaps contain recently modified old articles.
+            # We only want to stop when an entire sitemap is completely older than date_from.
             dated = [e.last_modified for e in entries if e.last_modified]
-            if dated and min(dated) < date_from:
-                log(f"  Reached articles older than {date_from} -- stopping.")
+            if dated and max(dated) < date_from:
+                log(f"  Reached sitemap where newest article is older than {date_from} -- stopping.")
                 break
 
     # Sort newest first

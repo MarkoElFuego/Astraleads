@@ -40,6 +40,40 @@ def _project_folder(year: int, batch_num: int, project_num_in_batch: int, title:
     return _batch_folder(year, batch_num) / f"P{project_num_in_batch}_{slug}"
 
 
+def _detect_resume_state(year: int) -> tuple[int, int]:
+    """
+    Scan dezeen_scraped/YYYY/ and return (next_batch_num, next_pos_in_batch).
+
+    Looks at existing batch_NNN folders and counts P{N}_* subfolders.
+    If the last batch is full (>= batch_size), starts a new batch.
+    If it's partial, continues from the next free slot.
+
+    Returns (1, 1) if the year directory is empty or doesn't exist.
+    """
+    year_dir = _year_folder(year)
+    if not year_dir.exists():
+        return 1, 1
+
+    batch_dirs = sorted(year_dir.glob("batch_*"))
+    if not batch_dirs:
+        return 1, 1
+
+    # Find the highest batch number
+    last_batch_dir = batch_dirs[-1]
+    try:
+        batch_num = int(last_batch_dir.name.split("_")[1])
+    except (IndexError, ValueError):
+        return 1, 1
+
+    # Count existing P* project folders in that batch
+    p_folders = [d for d in last_batch_dir.iterdir()
+                 if d.is_dir() and re.match(r"P\d+_", d.name)]
+    pos_in_batch = len(p_folders) + 1   # next free slot
+
+    log(f"  Resuming {year}: batch_{batch_num:03d}, next position P{pos_in_batch}")
+    return batch_num, pos_in_batch
+
+
 # ── Core writer functions ─────────────────────────────────────────────────────
 
 def save_text(folder: Path, project_num: int, text: str, dry_run: bool = False):
@@ -162,12 +196,19 @@ class BatchOrganizer:
     def get_project_folder(self, title: str, year: int = 0) -> Path:
         """Return (and create) the folder for the current project."""
         if year == 0:
-            year = self.current_year or 2000  # fallback
-        # If year changed, flush current batch and reset numbering for the new year
-        if self.current_year and year != self.current_year:
-            self.flush_batch()
-            self.current_batch = 1
-            self._pos_in_batch = 1
+            year = self.current_year or 2000
+
+        if year != self.current_year:
+            # Either first project or year has changed
+            if self.current_year:
+                # Flush the old year's batch before switching
+                self.flush_batch()
+
+            # Auto-detect where to resume for this year
+            batch_num, pos_in_batch = _detect_resume_state(year)
+            self.current_batch = batch_num
+            self._pos_in_batch = pos_in_batch
+
         self.current_year = year
 
         folder = _project_folder(year, self.current_batch, self._pos_in_batch, title)

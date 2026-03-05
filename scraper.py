@@ -214,14 +214,9 @@ def scrape_batch(args: argparse.Namespace, d_from: date, d_to: date):
         return
 
     # ── 3. Set up organizer ───────────────────────────────────────────────────
-    # Determine starting batch number (continue from existing batches)
-    from state import OUTPUT_ROOT
-    existing_batches = sorted(OUTPUT_ROOT.glob("batch_*")) if OUTPUT_ROOT.exists() else []
-    start_batch = len(existing_batches) + 1 if args.resume and existing_batches else 1
-
+    # BatchOrganizer auto-detects existing batches per year via _detect_resume_state
     organizer = BatchOrganizer(
         batch_size=args.batch_size,
-        start_batch=start_batch,
         dry_run=args.dry_run,
     )
 

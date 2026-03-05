@@ -37,7 +37,7 @@ MIN_DIMENSION = 200  # pixels — skip anything smaller (icons, bullets)
 
 
 def _download_bytes(url: str) -> Optional[bytes]:
-    """Download raw bytes from a URL with retry logic."""
+    """Download raw bytes from a URL with retry logic, resilient to chunk drops."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT, stream=True)
@@ -45,9 +45,16 @@ def _download_bytes(url: str) -> Optional[bytes]:
                 log(f"    Image 404: {url}")
                 return None
             resp.raise_for_status()
-            return resp.content
-        except requests.exceptions.RequestException as e:
-            log(f"    Image download error (attempt {attempt}/{MAX_RETRIES}): {e}")
+            
+            # Read in chunks to avoid ChunkedEncodingError crashing the whole script
+            content = bytearray()
+            for chunk in resp.iter_content(chunk_size=8192):
+                if chunk:
+                    content.extend(chunk)
+            return bytes(content)
+            
+        except (requests.exceptions.RequestException, requests.exceptions.ChunkedEncodingError) as e:
+            log(f"    Image download error (attempt {attempt}/{MAX_RETRIES}): {type(e).__name__}")
             if attempt < MAX_RETRIES:
                 time.sleep(RETRY_BACKOFF * attempt)
 

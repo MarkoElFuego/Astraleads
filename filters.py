@@ -2,49 +2,52 @@
 filters.py — Relevance filtering for Dezeen articles.
 
 Decides whether an article is worth scraping based on its tag list.
+Uses substring matching: a tag CONTAINS any keyword → it matches.
+This handles Dezeen's composite tags like "Residential architecture and interiors",
+"Portuguese houses", "Renovations" etc.
 """
 
-# ── Tags that make an article relevant ──────────────────────────────────────
-ACCEPT_TAGS = {
-    "interiors",
-    "interior",
-    "residential",
-    "restaurant",
-    "hotel",
-    "cafe",
-    "bar",
-    "office",
-    "retail",
-    "hospitality",
-    "house",
-    "apartment",
-    "renovation",
-    "refurbishment",
+# ── Keywords: a tag is accepted if it CONTAINS any of these (case-insensitive) ─
+ACCEPT_KEYWORDS = {
+    # Interiors / spaces
+    "interior", "interiors",
+    "living room", "bedroom", "kitchen", "bathroom", "lobby",
+
+    # Dwelling types
+    "house", "houses", "home", "homes",
+    "apartment", "flat", "loft", "penthouse", "villa", "cottage",
+    "cabin", "farmhouse", "bungalow", "townhouse",
+
+    # Hospitality
+    "hotel", "hostel", "resort", "motel", "spa", "wellness",
+    "restaurant", "cafe", "bar", "lounge", "bistro",
+
+    # Commercial / working
+    "office", "workspace", "co-working", "studio", "showroom",
+    "retail", "store", "shop", "boutique", "gallery",
+    "clinic", "library",
+
+    # Transformations
+    "renovation", "renovations", "refurbishment", "conversion",
+    "restoration", "remodel", "revamp", "adaptive reuse",
+
+    # Dezeen's own tags
     "dezeen showroom",
-    "showroom",
-    "living room",
-    "bedroom",
-    "kitchen",
-    "bathroom",
-    "lobby",
-    "workspace",
-    "co-working",
+    "residential architecture",
 }
 
-# ── Tags that disqualify an article (unless an ACCEPT tag is also present) ──
-REJECT_TAGS = {
-    "opinion",
-    "interview",
-    "video",
-    "podcast",
-    "events",
-    "competitions",
-    "jobs",
-    "climate",
-    "sustainability",
-    "politics",
-    "obituary",
+# ── Keywords that disqualify an article (unless an ACCEPT keyword also hits) ─
+REJECT_KEYWORDS = {
+    "opinion", "podcast", "video", "jobs", "obituary",
+    "competitions", "shortlist", "award",
+    "dezeen agenda", "dezeen debate", "dezeen weekly",
 }
+
+
+def _contains_any(tag: str, keywords: set) -> bool:
+    """Return True if tag contains any of the keywords (case-insensitive)."""
+    t = tag.lower().strip()
+    return any(kw in t for kw in keywords)
 
 
 def is_relevant(tags: list[str]) -> tuple[bool, str]:
@@ -57,21 +60,18 @@ def is_relevant(tags: list[str]) -> tuple[bool, str]:
     Returns:
         (is_relevant: bool, reason: str) — reason is used for logging.
     """
-    normalised = {t.lower().strip() for t in tags}
-
-    has_accept = bool(normalised & ACCEPT_TAGS)
-    has_reject = bool(normalised & REJECT_TAGS)
+    has_accept = any(_contains_any(t, ACCEPT_KEYWORDS) for t in tags)
+    has_reject = any(_contains_any(t, REJECT_KEYWORDS) for t in tags)
 
     if has_accept and has_reject:
-        # Accept tags win — e.g. "interiors" + "sustainability" is still useful
-        return True, "accepted (mixed tags, accept wins)"
+        # Accept wins — e.g. a hotel article tagged "dezeen debate" still counts
+        return True, "accepted (mixed signals, accept wins)"
 
     if has_accept:
         return True, "accepted"
 
     if has_reject:
-        matched = normalised & REJECT_TAGS
-        return False, f"rejected ({', '.join(sorted(matched))})"
+        matched = [t for t in tags if _contains_any(t, REJECT_KEYWORDS)]
+        return False, f"rejected ({', '.join(sorted(matched[:3]))})"
 
-    # No matching tags either way: skip (news, tech, etc.)
     return False, "no relevant tags"
